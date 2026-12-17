@@ -1,8 +1,20 @@
 import os
-from math import gcd
+from math import gcd, isqrt
 
-# Deterministic Miller-Rabin bases valid for every n < 2^64.
-_MR_BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+# Deterministic Miller-Rabin base sets, tiered by size.  The last set
+# decides every n < 2^64; the smaller tiers use the well-known published
+# thresholds for their base sets, so small inputs skip most powmods.
+_MR_TIERS = (
+    (2047, (2,)),
+    (1373653, (2, 3)),
+    (9080191, (31, 73)),
+    (25326001, (2, 3, 5)),
+    (3215031751, (2, 3, 5, 7)),
+    (4759123141, (2, 7, 61)),
+    (1152302898747, (2, 3, 5, 7, 11)),
+    (341550071728321, (2, 3, 5, 7, 11, 13, 17)),
+    (18446744073709551616, (2, 325, 9375, 28178, 450775, 9780504, 1795265022)),
+)
 
 
 def _small_primes(limit):
@@ -17,32 +29,34 @@ def _small_primes(limit):
     return [i for i in range(2, limit + 1) if sieve[i]]
 
 
-_SMALL = _small_primes(100)
+_SMALL = _small_primes(1000)
+_SMALL_SET = frozenset(_SMALL)
 
 
 def is_prime(n):
     if n < 2:
         return False
-    for p in _SMALL:
-        if n % p == 0:
-            return n == p
-        if p * p > n:
-            return True
+    if n in _SMALL_SET:
+        return True
+    if n % 2 == 0 or n % 3 == 0 or n % 5 == 0 or n % 7 == 0:
+        return False
     d = n - 1
-    s = 0
-    while d % 2 == 0:
-        d //= 2
-        s += 1
-    for a in _MR_BASES:
+    s = (d & -d).bit_length() - 1
+    d >>= s
+    nm1 = n - 1
+    for limit, bases in _MR_TIERS:
+        if n < limit:
+            break
+    for a in bases:
         a %= n
         if a == 0:
             continue
         x = pow(a, d, n)
-        if x == 1 or x == n - 1:
+        if x == 1 or x == nm1:
             continue
         for _ in range(s - 1):
             x = (x * x) % n
-            if x == n - 1:
+            if x == nm1:
                 break
         else:
             return False
@@ -50,33 +64,44 @@ def is_prime(n):
 
 
 def _rho(n):
+    # Brent's cycle search with batched gcd.  The polynomial constant
+    # walks 1, 2, 3, ... so a cycle that closes without a factor for
+    # one constant is retried with the next; the walk is fully
+    # deterministic, hence two runs write identical bytes.
     if n % 2 == 0:
         return 2
     if n % 3 == 0:
         return 3
+    _gcd = gcd
     c = 1
     while True:
         y = 2
         r = 1
         g = 1
-        m = 64
+        m = 128
         ys = y
         x = y
-        while g == 1:
+        while g == 1 and r <= 1 << 22:
             x = y
-            for _ in range(r):
+            i = r
+            while i:
                 y = (y * y + c) % n
+                i -= 1
             k = 0
             while k < r and g == 1:
                 ys = y
                 prod = 1
-                for _ in range(min(m, r - k)):
+                take = r - k
+                if take > m:
+                    take = m
+                while take:
                     y = (y * y + c) % n
                     diff = x - y
                     if diff < 0:
                         diff = -diff
                     prod = (prod * diff) % n
-                g = gcd(prod, n)
+                    take -= 1
+                g = _gcd(prod, n)
                 k += m
             r <<= 1
         if g == n:
@@ -86,31 +111,59 @@ def _rho(n):
                 diff = x - ys
                 if diff < 0:
                     diff = -diff
-                g = gcd(diff, n)
-        if g != n:
+                g = _gcd(diff, n)
+        if 1 < g < n:
             return g
         c += 1
 
 
+_FCACHE = {}
+
+
+def _merge(out, part):
+    for p, e in part.items():
+        out[p] = out.get(p, 0) + e
+
+
 def _factor_into(n, out):
-    stack = [n]
-    while stack:
-        v = stack.pop()
-        if v == 1:
-            continue
-        if is_prime(v):
-            out[v] = out.get(v, 0) + 1
-            continue
-        d = _rho(v)
-        stack.append(d)
-        stack.append(v // d)
+    # n is coprime to every small prime (trial division already ran),
+    # so each piece only needs the square shortcut, a primality test,
+    # or one rho split.  Results are cached per value: repeated inputs
+    # and repeated subproblems factor only once.
+    if n == 1:
+        return
+    cached = _FCACHE.get(n)
+    if cached is not None:
+        _merge(out, cached)
+        return
+    root = isqrt(n)
+    if root * root == n:
+        inner = {}
+        _factor_into(root, inner)
+        doubled = {p: e * 2 for p, e in inner.items()}
+        _FCACHE[n] = doubled
+        _merge(out, doubled)
+        return
+    if is_prime(n):
+        prime_part = {n: 1}
+        _FCACHE[n] = prime_part
+        _merge(out, prime_part)
+        return
+    d = _rho(n)
+    part = {}
+    _factor_into(d, part)
+    _factor_into(n // d, part)
+    _FCACHE[n] = part
+    _merge(out, part)
 
 
 def sigma(n):
     factors = {}
     rest = n
+    exhausted = False
     for p in _SMALL:
         if p * p > rest:
+            exhausted = True
             break
         while rest % p == 0:
             factors[p] = factors.get(p, 0) + 1
@@ -118,10 +171,19 @@ def sigma(n):
         if rest == 1:
             break
     if rest > 1:
-        _factor_into(rest, factors)
+        if exhausted:
+            # Trial division passed sqrt(rest): rest is prime.
+            factors[rest] = factors.get(rest, 0) + 1
+        else:
+            _factor_into(rest, factors)
     total = 1
     for p, e in factors.items():
-        total *= (pow(p, e + 1) - 1) // (p - 1)
+        term = 1
+        run = 1
+        for _ in range(e):
+            run *= p
+            term += run
+        total *= term
     return total
 
 
