@@ -83,24 +83,17 @@ def _rho(n):
         x = y
         while g == 1 and r <= 1 << 22:
             x = y
-            i = r
-            while i:
+            for _ in range(r):
                 y = (y * y + c) % n
-                i -= 1
             k = 0
             while k < r and g == 1:
                 ys = y
                 prod = 1
-                take = r - k
-                if take > m:
-                    take = m
-                while take:
+                # Signed differences are fine: the product is reduced
+                # mod n each step, which lands it back in [0, n).
+                for _ in range(m if r - k > m else r - k):
                     y = (y * y + c) % n
-                    diff = x - y
-                    if diff < 0:
-                        diff = -diff
-                    prod = (prod * diff) % n
-                    take -= 1
+                    prod = (prod * (x - y)) % n
                 g = _gcd(prod, n)
                 k += m
             r <<= 1
@@ -108,10 +101,7 @@ def _rho(n):
             g = 1
             while g == 1:
                 ys = (ys * ys + c) % n
-                diff = x - ys
-                if diff < 0:
-                    diff = -diff
-                g = _gcd(diff, n)
+                g = _gcd(x - ys, n)
         if 1 < g < n:
             return g
         c += 1
