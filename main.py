@@ -79,6 +79,24 @@ def _is_prime(n):
     return True
 
 
+def _fermat(n, cap):
+    """Fermat factor search for two close factors; 0 when not found."""
+    a = isqrt(n) + 1
+    b2 = a * a - n
+    for _ in range(cap):
+        # squares mod 64 are 0, 1, 4, 9, 16, 17, 25, 33, 36, 41, 49, 57
+        if (144680414395695635 >> (b2 & 63)) & 1:
+            b = isqrt(b2)
+            if b * b == b2:
+                d = a - b
+                if d > 1:
+                    return d
+                return 0
+        b2 += 2 * a + 1
+        a += 1
+    return 0
+
+
 def _brent(n, c, gcd=gcd):
     """One Brent Pollard-rho run, polynomial x*x + c from y = 2.
 
@@ -138,6 +156,13 @@ def _brent(n, c, gcd=gcd):
 
 def _rho(n):
     """A nontrivial factor of composite n (no prime factor <= 997)."""
+    if n.bit_length() > 50:
+        # 256 Fermat steps catch factor pairs differing by up to about
+        # 2 million near 2**31 (the close-prime cases), at a waste of
+        # only a few ms per batch when the factors are not close.
+        d = _fermat(n, 256)
+        if d:
+            return d
     c = 1
     while True:
         d = _brent(n, c)
@@ -154,6 +179,20 @@ def _factor(m, fac):
         _factor(r, sub)
         for p, e in sub.items():
             fac[p] = fac.get(p, 0) + 2 * e
+        return
+    # Perfect cubes (p**3 for p up to 2**20) would cost rho about
+    # sqrt(p) steps; a float-seeded cube root, verified exactly, is
+    # far cheaper. The verification makes the float seed safe.
+    c = int(round(m ** (1.0 / 3.0)))
+    while (c + 1) * (c + 1) * (c + 1) <= m:
+        c += 1
+    while c * c * c > m:
+        c -= 1
+    if c > 1 and c * c * c == m:
+        sub = {}
+        _factor(c, sub)
+        for p, e in sub.items():
+            fac[p] = fac.get(p, 0) + 3 * e
         return
     if _is_prime(m):
         fac[m] = fac.get(m, 0) + 1
