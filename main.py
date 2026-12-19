@@ -1,52 +1,68 @@
 import os
 from math import gcd, isqrt
 
-# Deterministic Miller-Rabin base sets, tiered by size.  The last set
-# decides every n < 2^64; the smaller tiers use the well-known published
-# thresholds for their base sets, so small inputs skip most powmods.
-_MR_TIERS = (
-    (2047, (2,)),
-    (1373653, (2, 3)),
-    (9080191, (31, 73)),
-    (25326001, (2, 3, 5)),
-    (3215031751, (2, 3, 5, 7)),
-    (4759123141, (2, 7, 61)),
-    (1152302898747, (2, 3, 5, 7, 11)),
-    (341550071728321, (2, 3, 5, 7, 11, 13, 17)),
-    (18446744073709551616, (2, 325, 9375, 28178, 450775, 9780504, 1795265022)),
+# Primes below 1000, grouped into chunks whose product stays below 2**128
+# so one gcd per chunk tells whether any prime of the chunk divides n.
+_PRIMES = (
+    3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67,
+    71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139,
+    149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223,
+    227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293,
+    307, 311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383,
+    389, 397, 401, 409, 419, 421, 431, 433, 439, 443, 449, 457, 461, 463,
+    467, 479, 487, 491, 499, 503, 509, 521, 523, 541, 547, 557, 563, 569,
+    571, 577, 587, 593, 599, 601, 607, 613, 617, 619, 631, 641, 643, 647,
+    653, 659, 661, 673, 677, 683, 691, 701, 709, 719, 727, 733, 739, 743,
+    751, 757, 761, 769, 773, 787, 797, 809, 811, 821, 823, 827, 829, 839,
+    853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929, 937, 941,
+    947, 953, 967, 971, 977, 983, 991, 997,
 )
 
-
-def _small_primes(limit):
-    sieve = bytearray(b"\x01") * (limit + 1)
-    sieve[0] = 0
-    sieve[1] = 0
-    for i in range(2, int(limit ** 0.5) + 1):
-        if sieve[i]:
-            step = i
-            start = i * i
-            sieve[start:limit + 1:step] = b"\x00" * ((limit - start) // step + 1)
-    return [i for i in range(2, limit + 1) if sieve[i]]
-
-
-_SMALL = _small_primes(1000)
-_SMALL_SET = frozenset(_SMALL)
+_CHUNKS = []
+_prod = 1
+_group = []
+for _q in _PRIMES:
+    if _prod * _q >= (1 << 128):
+        _CHUNKS.append((_prod, tuple(_group)))
+        _prod = _q
+        _group = [_q]
+    else:
+        _prod *= _q
+        _group.append(_q)
+_CHUNKS.append((_prod, tuple(_group)))
+del _prod, _group, _q
 
 
-def is_prime(n):
+def _is_prime(n):
+    """Deterministic Miller-Rabin for n < 2**64 (tiered base sets)."""
     if n < 2:
         return False
-    if n in _SMALL_SET:
-        return True
-    if n % 2 == 0 or n % 3 == 0 or n % 5 == 0 or n % 7 == 0:
-        return False
+    if n & 1 == 0:
+        return n == 2
     d = n - 1
     s = (d & -d).bit_length() - 1
     d >>= s
+    if n < 2047:
+        bases = (2,)
+    elif n < 1373653:
+        bases = (2, 3)
+    elif n < 9080191:
+        bases = (31, 73)
+    elif n < 25326001:
+        bases = (2, 3, 5)
+    elif n < 3215031751:
+        bases = (2, 3, 5, 7)
+    elif n < 4759123141:
+        bases = (2, 7, 61)
+    elif n < 2152302898747:
+        bases = (2, 3, 5, 7, 11)
+    elif n < 3474749660383:
+        bases = (2, 3, 5, 7, 11, 13)
+    elif n < 341550071728321:
+        bases = (2, 3, 5, 7, 11, 13, 17)
+    else:
+        bases = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
     nm1 = n - 1
-    for limit, bases in _MR_TIERS:
-        if n < limit:
-            break
     for a in bases:
         a %= n
         if a == 0:
@@ -55,7 +71,7 @@ def is_prime(n):
         if x == 1 or x == nm1:
             continue
         for _ in range(s - 1):
-            x = (x * x) % n
+            x = x * x % n
             if x == nm1:
                 break
         else:
@@ -63,148 +79,149 @@ def is_prime(n):
     return True
 
 
+def _brent(n, c, gcd=gcd):
+    """One Brent Pollard-rho run, polynomial x*x + c from y = 2.
+
+    Single pass: the tortoise x teleports to the hare y at powers of two
+    and every hare step is compared against x through a batched product
+    of differences, with a gcd every 128 steps (and at each teleport).
+    The inner loop is unrolled by 8 and reduces the product mod n every
+    4 steps, which measured fastest on hard semiprimes.
+    """
+    y = 2
+    x = y
+    r = 1
+    w = 0
+    g = 1
+    m = 128
+    ys = y
+    while g == 1:
+        ys = y
+        lim = r - w
+        if lim > m:
+            lim = m
+        q = 1
+        full = lim & ~7
+        for _ in range(0, full, 8):
+            y = (y * y + c) % n
+            q *= x - y
+            y = (y * y + c) % n
+            q *= x - y
+            y = (y * y + c) % n
+            q *= x - y
+            y = (y * y + c) % n
+            q = q * (x - y) % n
+            y = (y * y + c) % n
+            q *= x - y
+            y = (y * y + c) % n
+            q *= x - y
+            y = (y * y + c) % n
+            q *= x - y
+            y = (y * y + c) % n
+            q = q * (x - y) % n
+        for _ in range(lim - full):
+            y = (y * y + c) % n
+            q = q * (x - y) % n
+        g = gcd(q, n)
+        w += lim
+        if w == r:
+            x = y
+            r <<= 1
+            w = 0
+    if g == n:
+        g = 1
+        while g == 1:
+            ys = (ys * ys + c) % n
+            g = gcd(x - ys, n)
+    return g
+
+
 def _rho(n):
-    # Brent's cycle search with batched gcd.  The polynomial constant
-    # walks 1, 2, 3, ... so a cycle that closes without a factor for
-    # one constant is retried with the next; the walk is fully
-    # deterministic, hence two runs write identical bytes.
-    if n % 2 == 0:
-        return 2
-    if n % 3 == 0:
-        return 3
-    _gcd = gcd
+    """A nontrivial factor of composite n (no prime factor <= 997)."""
     c = 1
     while True:
-        y = 2
-        r = 1
-        g = 1
-        m = 128
-        ys = y
-        x = y
-        while g == 1 and r <= 1 << 22:
-            x = y
-            for _ in range(r):
-                y = (y * y + c) % n
-            k = 0
-            while k < r and g == 1:
-                ys = y
-                prod = 1
-                # Signed differences are fine: the product is reduced
-                # mod n each step, which lands it back in [0, n).
-                for _ in range(m if r - k > m else r - k):
-                    y = (y * y + c) % n
-                    prod = (prod * (x - y)) % n
-                g = _gcd(prod, n)
-                k += m
-            r <<= 1
-        if g == n:
-            g = 1
-            while g == 1:
-                ys = (ys * ys + c) % n
-                g = _gcd(x - ys, n)
-        if 1 < g < n:
-            return g
+        d = _brent(n, c)
+        if 1 < d < n:
+            return d
         c += 1
 
 
-_FCACHE = {}
-
-
-def _merge(out, part):
-    for p, e in part.items():
-        out[p] = out.get(p, 0) + e
-
-
-def _factor_into(n, out):
-    # n is coprime to every small prime (trial division already ran),
-    # so each piece only needs the square shortcut, a primality test,
-    # or one rho split.  Results are cached per value: repeated inputs
-    # and repeated subproblems factor only once.
-    if n == 1:
+def _factor(m, fac):
+    """Add the prime factorization of m (m > 1) into dict fac."""
+    r = isqrt(m)
+    if r * r == m:
+        sub = {}
+        _factor(r, sub)
+        for p, e in sub.items():
+            fac[p] = fac.get(p, 0) + 2 * e
         return
-    cached = _FCACHE.get(n)
-    if cached is not None:
-        _merge(out, cached)
+    if _is_prime(m):
+        fac[m] = fac.get(m, 0) + 1
         return
-    root = isqrt(n)
-    if root * root == n:
-        inner = {}
-        _factor_into(root, inner)
-        doubled = {p: e * 2 for p, e in inner.items()}
-        _FCACHE[n] = doubled
-        _merge(out, doubled)
-        return
-    if is_prime(n):
-        prime_part = {n: 1}
-        _FCACHE[n] = prime_part
-        _merge(out, prime_part)
-        return
-    d = _rho(n)
-    part = {}
-    _factor_into(d, part)
-    _factor_into(n // d, part)
-    _FCACHE[n] = part
-    _merge(out, part)
+    d = _rho(m)
+    _factor(d, fac)
+    _factor(m // d, fac)
 
 
-def sigma(n):
-    factors = {}
-    rest = n
-    exhausted = False
-    for p in _SMALL:
-        if p * p > rest:
-            exhausted = True
-            break
-        while rest % p == 0:
-            factors[p] = factors.get(p, 0) + 1
-            rest //= p
-        if rest == 1:
-            break
-    if rest > 1:
-        if exhausted:
-            # Trial division passed sqrt(rest): rest is prime.
-            factors[rest] = factors.get(rest, 0) + 1
+def _sigma(n):
+    """Sum of all positive divisors of n (2 <= n < 2**62)."""
+    result = 1
+    if n & 1 == 0:
+        e = (n & -n).bit_length() - 1
+        n >>= e
+        result = (1 << (e + 1)) - 1
+        if n == 1:
+            return result
+    for prod, primes in _CHUNKS:
+        p0 = primes[0]
+        if p0 * p0 > n:
+            return result * (n + 1)
+        g = gcd(n, prod)
+        if g > 1:
+            for p in primes:
+                if g % p == 0:
+                    e = 1
+                    n //= p
+                    while n % p == 0:
+                        n //= p
+                        e += 1
+                    result *= (pow(p, e + 1) - 1) // (p - 1)
+                    if n == 1:
+                        return result
+    fac = {}
+    _factor(n, fac)
+    for p, e in fac.items():
+        if e == 1:
+            result *= p + 1
         else:
-            _factor_into(rest, factors)
-    total = 1
-    for p, e in factors.items():
-        term = 1
-        run = 1
-        for _ in range(e):
-            run *= p
-            term += run
-        total *= term
-    return total
+            result *= (pow(p, e + 1) - 1) // (p - 1)
+    return result
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    name = None
-    for entry in os.listdir(in_dir):
-        if entry.endswith(".in"):
-            name = entry
+    indir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    outdir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    in_name = None
+    for name in os.listdir(indir):
+        if name.endswith(".in"):
+            in_name = name
             break
-    if name is None:
-        name = os.listdir(in_dir)[0]
-    with open(os.path.join(in_dir, name), "rb") as fh:
+    with open(os.path.join(indir, in_name), "rb") as fh:
         data = fh.read().split()
-    numbers = [int(tok) for tok in data[1:]]
+    count = int(data[0])
     cache = {}
-    lines = []
-    for value in numbers:
-        got = cache.get(value)
-        if got is None:
-            got = sigma(value)
-            cache[value] = got
-        lines.append(str(got))
-    out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
-    os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, out_name), "w") as fh:
-        fh.write("\n".join(lines))
-        if lines:
-            fh.write("\n")
+    out = []
+    append = out.append
+    for tok in data[1:1 + count]:
+        x = int(tok)
+        s = cache.get(x)
+        if s is None:
+            s = _sigma(x)
+            cache[x] = s
+        append(str(s))
+    out_path = os.path.join(outdir, in_name[:-3] + ".out")
+    with open(out_path, "w") as fh:
+        fh.write("\n".join(out) + "\n")
 
 
-if __name__ == "__main__":
-    main()
+main()
